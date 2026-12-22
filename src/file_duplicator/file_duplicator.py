@@ -1,7 +1,9 @@
+import re
 import shutil
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, QObject, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -29,14 +31,53 @@ from PySide6.QtGui import (
 )
 import qdarktheme
 
-from .constants import (
+from utils.constants import (
     HELP_TEXT, HELP_URL
 )
-from .cache_manager import get_cache, update_cache
+from utils.cache_manager import get_cache, update_cache
 from version import Version
 
+from .update_manager import (
+    can_self_update,
+    check_for_update,
+    start_update,
+)
 
-# import subprocess
+
+class BackgroundTask(QObject):
+    """
+    함수 하나를 daemon 스레드에서 실행하고 결과/에러를 시그널로 돌려준다.
+    (QThread와 달리 창이 닫히거나 앱이 종료돼도 실행 중인 스레드 때문에 크래시가 나지 않는다.)
+    """
+
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def is_running(self):
+        return self._thread.is_alive()
+
+    def _run(self):
+        try:
+            result = self._fn()
+        except Exception as e:
+            self._emit(self.failed, str(e))
+            return
+        self._emit(self.succeeded, result)
+
+    @staticmethod
+    def _emit(signal, value):
+        try:
+            signal.emit(value)
+        except RuntimeError:
+            pass  # 결과를 받을 창이 이미 닫혀 객체가 삭제됨
 
 
 class FileDuplicator(QMainWindow):
@@ -54,7 +95,8 @@ class FileDuplicator(QMainWindow):
         
         ## variables
         self.before_raw_path = ""
-        
+        self.update_thread = None
+
         self.init_ui()
         
     
@@ -106,7 +148,7 @@ class FileDuplicator(QMainWindow):
         
         update_action = QAction("업데이트 확인", self)
         update_action.setShortcut(QKeySequence.StandardKey.Refresh)
-        update_action.triggered.connect(lambda _=False: self.open_website(HELP_URL))
+        update_action.triggered.connect(lambda _=False: self.check_for_update(silent=False))
         update_action.setStatusTip("새 버전이 있는지 확인하고 업데이트를 진행합니다.")
         update_action.setIcon(self.icon(QStyle.StandardPixmap.SP_BrowserReload))
         
@@ -163,6 +205,94 @@ class FileDuplicator(QMainWindow):
         )
     
     
+    # ------------------------------------------------------------------
+    # 자동 업데이트
+    # ------------------------------------------------------------------
+
+    def check_for_update(self, silent=True):
+        """
+        GitHub 최신 릴리스를 백그라운드에서 확인한다.
+        silent=True(시작 시 자동 확인)면 새 버전이 있을 때만 알리고,
+        '최신 버전' 안내나 네트워크 오류는 표시하지 않는다.
+        """
+        if self.update_thread is not None and self.update_thread.is_running():
+            return
+
+        self.statusBar().showMessage("업데이트 확인 중...")
+
+        thread = BackgroundTask(lambda: check_for_update(Version.CURRENT), self)
+        thread.succeeded.connect(lambda release: self.on_update_checked(release, silent))
+        thread.failed.connect(lambda error: self.on_update_check_failed(error, silent))
+        self.update_thread = thread
+        thread.start()
+
+
+    def on_update_checked(self, release, silent):
+        self.statusBar().showMessage(Version.current_formatted())
+
+        if release is None:
+            if not silent:
+                QMessageBox.information(
+                    self, "업데이트 확인",
+                    f"최신 버전을 사용 중입니다. ({Version.current_formatted()})"
+                )
+            return
+
+        latest = Version.format(release.version)
+        current = Version.current_formatted()
+
+        if not can_self_update():
+            # 개발 환경: 설치 폴더 교체 대신 릴리스 페이지를 안내한다.
+            answer = QMessageBox.question(
+                self, "업데이트 확인",
+                f"새 버전 {latest}이(가) 있습니다. (현재 {current})\n\n"
+                "개발 환경에서는 자동 업데이트를 할 수 없습니다.\n릴리스 페이지를 열까요?"
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self.open_website(f"{HELP_URL}/releases/latest")
+            return
+
+        answer = QMessageBox.question(
+            self, "업데이트",
+            f"새 버전 {latest}이(가) 있습니다. (현재 {current})\n\n"
+            "지금 업데이트할까요?\n업데이트가 끝나면 프로그램이 자동으로 다시 실행됩니다."
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.install_update(release)
+
+
+    def on_update_check_failed(self, error, silent):
+        self.statusBar().showMessage(Version.current_formatted())
+        print("업데이트 확인 실패:", error)
+        if not silent:
+            QMessageBox.warning(self, "업데이트 확인", f"업데이트를 확인하지 못했습니다.\n\n{error}")
+
+
+    def install_update(self, release):
+        progress = QProgressDialog(
+            f"{Version.format(release.version)} 다운로드 중...", None, 0, 0, self
+        )
+        progress.setWindowTitle("업데이트")
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+
+        def on_success(_):
+            progress.close()
+            # updater.exe가 이 프로세스의 종료를 기다렸다가 설치 폴더를 교체한다.
+            QApplication.quit()
+
+        def on_failed(error):
+            progress.close()
+            QMessageBox.critical(self, "업데이트", f"업데이트에 실패했습니다.\n\n{error}")
+
+        thread = BackgroundTask(lambda: start_update(release), self)
+        thread.succeeded.connect(on_success)
+        thread.failed.connect(on_failed)
+        self.update_thread = thread
+        thread.start()
+
+
     def init_ui(self):
         self.file_path = QLineEdit()
         self.file_path.setPlaceholderText("복제할 파일을 드래그 앤 드랍하거나 선택하세요.")
@@ -367,7 +497,8 @@ class FileDuplicator(QMainWindow):
     def make_name(self, source: Path, index: int) -> str:
         filename = source.stem if self.new_name.text() == "" else self.new_name.text()
         indexname = f"{index:0{self.zero_index.value()}d}"
-        return f"{self.prefix.text()}{filename}{self.suffix.text()}{indexname}{self.filesuffix.text()}"
+        result = f"{self.prefix.text()}{filename}{self.suffix.text()}{indexname}{self.filesuffix.text()}"
+        return self.clean_filename(result)
 
     def update_preview(self):
         raw_path = self.file_path.text().strip()
@@ -566,4 +697,12 @@ class FileDuplicator(QMainWindow):
     def open_website(self, url):
         # Pass a QUrl object to QDesktopServices
         QDesktopServices.openUrl(QUrl(url))
+    
+    def clean_filename(self, filename, replacement="_"):
+        # Windows/Linux/macOS 파일 이름 금지 문자: \ / : * ? " < > |
+        # 제어 문자 및 공백 등을 안전하게 변환
+        cleaned = re.sub(r'[\/:*?"<>|\\\[\]]', replacement, filename)
+        # 연속된 공백이나 치환 문자가 여러 개 생기는 경우 정리
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        return cleaned
 

@@ -13,6 +13,7 @@ def save_cache(data):
     :param data: 저장할 딕셔너리 데이터
     """
     try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
         # print(f"✅ 캐시 저장 성공: {CACHE_FILE}")

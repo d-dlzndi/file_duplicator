@@ -71,11 +71,34 @@ jobs:
             main.py
 
 
+      - name: Build updater - 자동 업데이트용 updater.exe
+        run: |
+          uv run pyinstaller `
+            --noconfirm `
+            --noconsole `
+            --onefile `
+            --clean `
+            --name "updater" `
+            src/updater/updater.py
+
+
+      - name: Bundle updater - updater.exe를 앱 폴더에 포함
+        # update_manager.validate_update()가 zip 안의 updater.exe를 필수로 검사한다.
+        shell: pwsh
+        run: |
+          Copy-Item "dist/updater.exe" "dist/File-Duplicator/updater.exe" -Force
+          foreach ($f in "File-Duplicator.exe", "updater.exe", "_internal") {
+            if (-not (Test-Path "dist/File-Duplicator/$f")) { throw "Missing in bundle: $f" }
+          }
+
+
       - name: Create ZIP
+        # 폴더 자체가 아니라 내용물(/*)을 압축해야 zip 최상위에 File-Duplicator.exe가 위치한다.
+        # (update_manager가 압축 해제 폴더 바로 아래에서 exe를 찾음)
         shell: pwsh
         run: |
           Compress-Archive `
-            -Path "dist/File-Duplicator" `
+            -Path "dist/File-Duplicator/*" `
             -DestinationPath "dist/File-Duplicator-$env:VERSION.zip"
 
 

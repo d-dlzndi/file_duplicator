@@ -1,3 +1,5 @@
+import os
+
 
 HELP_TEXT = """
 
@@ -21,4 +23,9 @@ HELP_URL = "https://github.com/d-dlzndi/file_duplicator"
 APP_ID = "com.ddl.fileduplicator.0.0"
 APP_ICON = "app_icon.ico"
 
-CACHE_FILE = "cache_data.json"
+# 설치 폴더는 자동 업데이트 때 통째로 교체되므로 설정은 사용자 데이터 폴더에 저장한다.
+CACHE_FILE = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+    "File-Duplicator",
+    "cache_data.json",
+)

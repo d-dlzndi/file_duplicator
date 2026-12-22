@@ -1,4 +1,6 @@
+## 임의로 추가
 _version.py
+cache/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
